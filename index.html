@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Index Image Preview + Random Picker</title>
+<style>
+  :root{
+    --bg:#0d1117;--panel:#141a24;--muted:#8b98a5;--text:#e6e9ef;--accent:#7dd3fc;--chip:#1f2633;--ok:#a7ffb3;--warn:#ffcf6b;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial}
+  .wrap{max-width:1100px;margin:24px auto;padding:12px}
+  .card{background:var(--panel);border:1px solid #1e2430;border-radius:16px;padding:16px;box-shadow:0 6px 20px rgba(0,0,0,.25)}
+  h1{margin:0 0 10px;font-size:22px}
+  p.hint{margin:8px 0 16px;color:var(--muted);font-size:14px}
+  .row{display:flex;gap:10px;flex-wrap:wrap}
+  input[type="url"]{flex:1;min-width:260px;background:#0f1420;border:1px solid #23304a;color:var(--text);padding:12px;border-radius:12px;outline:none}
+  button{background:var(--accent);color:#06202a;border:none;padding:10px 14px;border-radius:12px;font-weight:600;cursor:pointer}
+  button.secondary{background:#26344a;color:#cfe9f5}
+  button:disabled{opacity:.6;cursor:not-allowed}
+  .toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .status{margin-top:10px;font-size:13px;color:var(--muted)}
+  .chips{margin-top:10px;display:flex;flex-wrap:wrap;gap:6px}
+  .chip{background:var(--chip);border:1px solid #283449;color:#c7d2de;padding:4px 10px;border-radius:999px;font-size:12px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:10px;margin-top:14px}
+  .thumb{position:relative;background:#0f1420;border:1px solid #1f2a3d;border-radius:12px;overflow:hidden}
+  .thumb img{display:block;width:100%;height:110px;object-fit:cover}
+  .thumb .name{position:absolute;left:0;right:0;bottom:0;background:linear-gradient(transparent,rgba(0,0,0,.7));
+    padding:6px 8px;font-size:11px;color:#dfe7f0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .viewer{margin-top:16px;display:grid;grid-template-columns:1fr;gap:10px}
+  .viewer .stage{background:#0f1420;border:1px solid #1f2a3d;border-radius:14px;display:flex;align-items:center;justify-content:center;min-height:320px;overflow:auto}
+  .viewer img{max-width:100%;max-height:70vh}
+  .meta{display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:13px;color:#cfe9f5}
+  a{color:var(--accent);text-decoration:none}
+  .small{font-size:12px;color:var(--muted)}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>Index Image Preview + Random</h1>
+      <p class="hint">Paste a directory/index URL (e.g. <code>https://www.creative-wisdom.com/photography/girls/</code>) and load images (png, jpg, gif). Then hit “Random Image”.</p>
+      <div class="row">
+        <input id="urlInput" type="url" placeholder="https://example.com/path/" value="https://upload.speedrunwiki.com/images/girls/"/>
+        <div class="toolbar">
+          <button id="loadBtn">Load Images</button>
+          <button id="randBtn" class="secondary" disabled>Random Image</button>
+          <button id="clearBtn" class="secondary">Clear</button>
+        </div>
+      </div>
+      <div class="chips" id="chips"></div>
+      <div class="status" id="status"></div>
+
+      <div class="viewer">
+        <div class="stage" id="stage"><span class="small">Random image preview will appear here.</span></div>
+        <div class="meta" id="meta" style="display:none"></div>
+      </div>
+
+      <div class="grid" id="grid"></div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const urlInput = document.getElementById('urlInput');
+  const loadBtn  = document.getElementById('loadBtn');
+  const randBtn  = document.getElementById('randBtn');
+  const clearBtn = document.getElementById('clearBtn');
+  const statusEl = document.getElementById('status');
+  const grid     = document.getElementById('grid');
+  const stage    = document.getElementById('stage');
+  const meta     = document.getElementById('meta');
+  const chips    = document.getElementById('chips');
+
+  const IMG_EXT = /\.(png|jpe?g|gif)(?:\?|#|$)/i;
+
+  /** Proxy chain: try direct -> AllOrigins -> r.jina.ai  */
+  async function fetchIndexHtml(rawUrl){
+    const u = new URL(rawUrl);
+    const attempts = [
+      rawUrl, // direct (works if CORS enabled)
+      `https://api.allorigins.win/raw?url=${encodeURIComponent(rawUrl)}`,
+      // r.jina.ai mirror (works for both http/https by repeating scheme)
+      `https://r.jina.ai/${u.protocol}//${u.host}${u.pathname}${u.search||""}`
+    ];
+
+    let lastErr;
+    for (const attempt of attempts){
+      try{
+        const res = await fetch(attempt, {method:'GET'});
+        if(!res.ok) throw new Error(`HTTP ${res.status}`);
+        const text = await res.text();
+        // r.jina.ai sometimes serves a simplified view; still try to parse
+        if(!text || text.trim().length < 30) throw new Error('Empty/too short');
+        return {html:text, via:attempt};
+      }catch(e){
+        lastErr = e;
+      }
+    }
+    throw lastErr || new Error('Failed to fetch index.');
+  }
+
+  function extractLinks(html, baseUrl){
+    const out = [];
+    // First, try DOMParser (works with real HTML from AllOrigins/direct)
+    try{
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const as = doc.querySelectorAll('a[href]');
+      for(const a of as){
+        const href = a.getAttribute('href');
+        if(!href) continue;
+        const abs = new URL(href, baseUrl).href;
+        if(IMG_EXT.test(abs)) out.push(abs);
+      }
+    }catch(_){/* ignore */}
+
+    // If we still have none (e.g. simplified mirrors), try regex fallback:
+    if(out.length === 0){
+      const hrefRx = /href\s*=\s*["']([^"']+)["']/ig;
+      let m;
+      while((m = hrefRx.exec(html))){
+        try{
+          const abs = new URL(m[1], baseUrl).href;
+          if(IMG_EXT.test(abs)) out.push(abs);
+        }catch(_){}
+      }
+      // ultra fallback: find naked URLs
+      const urlRx = /(https?:\/\/[^\s"'<>]+?\.(?:png|jpe?g|gif))(?:\?[^"'<>\s]*)?/ig;
+      while((m = urlRx.exec(html))){
+        out.push(m[1]);
+      }
+    }
+
+    // Dedup
+    return Array.from(new Set(out));
+  }
+
+  function setStatus(msg, kind='info'){
+    const icon = kind==='ok' ? '✅' : kind==='warn' ? '⚠️' : 'ℹ️';
+    statusEl.textContent = `${icon} ${msg}`;
+  }
+
+  function showChips(items){
+    chips.innerHTML = '';
+    const mk = (t)=>{const s=document.createElement('span');s.className='chip';s.textContent=t;return s;};
+    items.forEach(x=>chips.appendChild(mk(x)));
+  }
+
+  function renderGrid(urls){
+    grid.innerHTML = '';
+    urls.forEach(u=>{
+      const div = document.createElement('div');
+      div.className = 'thumb';
+      const img = document.createElement('img');
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      img.src = u;
+      img.alt = u.split('/').pop() || 'image';
+      img.addEventListener('click', ()=>showInViewer(u));
+      const name = document.createElement('div');
+      name.className = 'name';
+      name.textContent = img.alt;
+      div.appendChild(img);
+      div.appendChild(name);
+      grid.appendChild(div);
+    });
+  }
+
+  function showInViewer(url){
+    stage.innerHTML = '';
+    const img = document.createElement('img');
+    img.src = url;
+    img.alt = 'Preview';
+    stage.appendChild(img);
+
+    meta.style.display = 'flex';
+    meta.innerHTML = '';
+    const a = document.createElement('a');
+    a.href = url; a.target='_blank'; a.rel='noopener';
+    a.textContent = 'Open original';
+    const fname = document.createElement('span');
+    fname.textContent = url.split('/').pop() || url;
+    fname.style.maxWidth='60%'; fname.style.overflow='hidden'; fname.style.textOverflow='ellipsis'; fname.style.whiteSpace='nowrap';
+    meta.append(
+      document.createTextNode('Now showing: '),
+      fname,
+      document.createTextNode(' — '),
+      a
+    );
+  }
+
+  let currentList = [];
+
+  loadBtn.addEventListener('click', async ()=>{
+    const raw = urlInput.value.trim();
+    if(!raw){ setStatus('Please paste a URL.', 'warn'); return; }
+    // Ensure trailing slash so relative links work on many index pages
+    let normalized = raw;
+    try{
+      const u = new URL(raw);
+      if(!u.pathname.endsWith('/')){ u.pathname += '/'; normalized = u.href; }
+    }catch(_){ setStatus('Invalid URL.', 'warn'); return; }
+
+    loadBtn.disabled = true; randBtn.disabled = true; setStatus('Loading index…');
+    showChips(['direct','AllOrigins','r.jina.ai'].map((x,i)=> i===0 ? `Trying: ${x}` : `Fallback: ${x}`));
+
+    try{
+      const {html, via} = await fetchIndexHtml(normalized);
+      const imgs = extractLinks(html, normalized);
+      currentList = imgs;
+
+      if(imgs.length === 0){
+        setStatus('No PNG/JPG/GIF links found on that page. If the site blocks directory listing or hides links with scripts, try a different URL.', 'warn');
+        grid.innerHTML = ''; randBtn.disabled = true;
+        return;
+      }
+      setStatus(`Found ${imgs.length} images.`, 'ok');
+      showChips([`Source OK`, `Images: ${imgs.length}`, (via.includes('allorigins')?'via: AllOrigins': via.includes('r.jina.ai')?'via: r.jina.ai':'via: direct')]);
+      renderGrid(imgs);
+      randBtn.disabled = false;
+      // Auto-show a random one
+      showInViewer(imgs[Math.floor(Math.random()*imgs.length)]);
+    }catch(e){
+      console.error(e);
+      setStatus('Could not load that URL (CORS/blocked). Try a different index, or one of the proxies may be rate-limited. ', 'warn');
+      grid.innerHTML=''; randBtn.disabled = true;
+    }finally{
+      loadBtn.disabled = false;
+    }
+  });
+
+  randBtn.addEventListener('click', ()=>{
+    if(!currentList.length) return;
+    const pick = currentList[Math.floor(Math.random()*currentList.length)];
+    showInViewer(pick);
+  });
+
+  clearBtn.addEventListener('click', ()=>{
+    currentList = [];
+    grid.innerHTML=''; stage.innerHTML='<span class="small">Random image preview will appear here.</span>';
+    meta.style.display='none';
+    setStatus('Cleared.');
+    randBtn.disabled = true;
+  });
+})();
+</script>
+</body>
+</html>
